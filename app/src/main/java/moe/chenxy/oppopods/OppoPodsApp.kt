@@ -4,17 +4,27 @@ import android.app.Application
 import android.util.Log
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
+import moe.chenxy.oppopods.config.A2dpPreferences
+import moe.chenxy.oppopods.config.ConfigManager
+import moe.chenxy.oppopods.config.ConnectionPopupPreferences
+import moe.chenxy.oppopods.artwork.PodImagePrefs
+import moe.chenxy.oppopods.utils.AppVisibility
 import java.util.concurrent.CopyOnWriteArraySet
 
 class OppoPodsApp : Application(), XposedServiceHelper.OnServiceListener {
     override fun onCreate() {
         super.onCreate()
+        AppVisibility.install(this)
         XposedServiceHelper.registerListener(this)
     }
 
     override fun onServiceBind(service: XposedService) {
         Log.d(TAG, "LSPosed service bound api=${service.apiVersion} framework=${service.frameworkName}/${service.frameworkVersionCode}")
         xposedService = service
+        val prefs = getSharedPreferences(ConfigManager.PREFS_NAME, MODE_PRIVATE)
+        PodImagePrefs.syncToService(prefs, service)
+        ConnectionPopupPreferences.sync(prefs, service)
+        A2dpPreferences.sync(getSharedPreferences(A2dpPreferences.PREFS_NAME, MODE_PRIVATE), service)
         notifyListeners(service)
     }
 

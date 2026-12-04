@@ -17,14 +17,14 @@ apksign {
 android {
     namespace = "moe.chenxy.oppopods"
     compileSdk = 37
+    compileSdkMinor = 2
 
     defaultConfig {
         applicationId = "moe.chenxy.oppopods"
         minSdk = 35
         targetSdk = 36
         versionCode = 20
-        versionName = "2.2.2"
-        buildConfigField("long", "BUILD_TIMESTAMP", System.currentTimeMillis().toString())
+        versionName = "2.3.1"
     }
 
     buildTypes {
@@ -37,6 +37,7 @@ android {
             )
         }
         release {
+            ndk.abiFilters.add("arm64-v8a")
             isMinifyEnabled = true
             isShrinkResources = true
             isDebuggable = false
@@ -75,6 +76,15 @@ android {
     }
 }
 
+androidComponents {
+    onVariants { variant ->
+        if (variant.buildType == "release" || variant.buildType == "releaseFast") {
+            variant.packaging.jniLibs.useLegacyPackaging.set(true)
+            variant.packaging.jniLibs.useLegacyPackagingFromBundle.set(true)
+        }
+    }
+}
+
 java {
     toolchain {
         languageVersion = JavaLanguageVersion.of(JavaVersion.VERSION_22.majorVersion)
@@ -108,10 +118,17 @@ dependencies {
     implementation(libs.miuix.preference)
     implementation(libs.miuix.icons)
     implementation(libs.miuix.blur)
+    implementation(libs.miuix.glass)
     implementation(libs.miuix.nav)
+
+    // Earbud model rendering
+    implementation(libs.filament)
+    implementation(libs.gltfio)
+    implementation(libs.filament.utils)
 
     // HyperOS Focus Island API
     implementation(libs.focus.api)
 
     testImplementation(libs.junit)
+    testImplementation(libs.json)
 }

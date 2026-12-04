@@ -11,24 +11,25 @@ object OppoPackets {
 
     /** Build a complete OPPO protocol packet. */
     fun buildPacket(cmd: Int, seq: Int = 0xF0, payload: ByteArray = byteArrayOf()): ByteArray {
-        val payLen = payload.size
-        // TotalLen = 7 (header fields after TotalLen: Res(2) + Cmd(2) + Seq(1) + PayLen(2)) + payLen
-        val totalLen = 7 + payLen
-        val packet = ByteArray(2 + totalLen) // Header(1) + TotalLen(1) + rest
-        packet[0] = 0xAA.toByte()           // Header
-        packet[1] = totalLen.toByte()        // TotalLen
-        packet[2] = 0x00                     // Res byte 1
-        packet[3] = 0x00                     // Res byte 2
-        packet[4] = (cmd and 0xFF).toByte()          // Cmd low byte
-        packet[5] = ((cmd shr 8) and 0xFF).toByte()  // Cmd high byte
-        packet[6] = seq.toByte()             // Seq
-        packet[7] = (payLen and 0xFF).toByte()        // PayLen low byte
-        packet[8] = ((payLen shr 8) and 0xFF).toByte() // PayLen high byte
-        payload.copyInto(packet, 9)
+        val totalLen = 7 + payload.size
+        val lengthBytes = if (totalLen < 0x80) 1 else 2
+        val packet = ByteArray(1 + lengthBytes + totalLen)
+        packet[0] = 0xAA.toByte()
+        packet[1] = (if (lengthBytes == 1) totalLen else (totalLen and 0x7F) or 0x80).toByte()
+        if (lengthBytes == 2) packet[2] = (totalLen shr 7).toByte()
+        val commandOffset = 3 + lengthBytes
+        packet[commandOffset] = cmd.toByte()
+        packet[commandOffset + 1] = (cmd shr 8).toByte()
+        packet[commandOffset + 2] = seq.toByte()
+        packet[commandOffset + 3] = payload.size.toByte()
+        packet[commandOffset + 4] = (payload.size shr 8).toByte()
+        payload.copyInto(packet, commandOffset + 5)
         return packet
     }
 
     fun buildQueryProductId(): ByteArray = buildPacket(Cmd.QUERY_PRODUCT_ID)
+
+    fun buildQueryArtworkColor(): ByteArray = buildPacket(0x010B)
 
     fun buildQueryAllEqualizers(): ByteArray =
         buildPacket(Cmd.QUERY_EQ_ALL, payload = byteArrayOf(0x01, 0x05))
@@ -76,7 +77,7 @@ object OppoPackets {
         maxValue: Int,
     ): ByteArray {
         val safeFrequencies = frequencies.ifEmpty { EqDefaults.FREQUENCIES }.take(32)
-        val nameBytes = name.toByteArray(Charsets.UTF_8).take(255).toByteArray()
+        val nameBytes = name.toByteArray(Charsets.UTF_8).take(EqDefaults.MAX_NAME_BYTES).toByteArray()
         val lower = minValue.coerceAtMost(maxValue).coerceIn(-128, 127)
         val upper = maxValue.coerceAtLeast(lower).coerceIn(-128, 127)
         val payload = ByteArray(6 + nameBytes.size + safeFrequencies.size * 3)
@@ -183,6 +184,8 @@ object GameModeFeature {
     const val DUAL_DEVICE_CONNECTION = 0x11
     const val FREE4_SPATIAL_SOUND = 0x1B
     const val MAIN = 0x28
+    /** Hi-Res / high tone quality switch (官方 App 的 setSwitchFeature(24, …))。 */
+    const val HI_RES = 0x18
 }
 
 /** Spatial audio mode values. */
@@ -222,6 +225,10 @@ object Cmd {
     const val QUERY_STATUS_RESPONSE = 0x810D
     /** Switch-feature response */
     const val SET_GAME_MODE_RESPONSE = 0x8403
+    /** Earbud-initiated feature-switch push (SEND_FEATURE_SW). */
+    const val FEATURE_SWITCH_NOTIFY = 0x0503
+    /** Same push, some firmwares set the response bit. */
+    const val FEATURE_SWITCH_NOTIFY_RESPONSE = 0x8503
     /** Spatial audio mode response */
     const val SET_SPATIAL_AUDIO_RESPONSE = 0x8422
     /** Set spatial sound switch response */
@@ -287,6 +294,17 @@ object EqDetailsParser {
 }
 
 /** Parses the exact six-digit product id returned by command 0x8103. */
+object ArtworkColorParser {
+    fun parse(packet: ByteArray): Int? {
+        if (packet.size < 11 || packet[0] != 0xAA.toByte()) return null
+        val command = (packet[4].toInt() and 0xFF) or ((packet[5].toInt() and 0xFF) shl 8)
+        if (command != 0x810B || packet[9].toInt() != 0) return null
+        val length = (packet[7].toInt() and 0xFF) or ((packet[8].toInt() and 0xFF) shl 8)
+        if (length < 2 || packet.size < 9 + length) return null
+        return (packet[10].toInt() and 0xFF).takeIf { it in 0..15 }
+    }
+}
+
 object ProductIdParser {
     fun parse(data: ByteArray): String? {
         if (data.size < 13 || data[0] != 0xAA.toByte()) return null
@@ -432,6 +450,30 @@ object Enums {
     fun dualDeviceConnectionPacket(enabled: Boolean): ByteArray = OppoPackets.buildPacket(
         cmd = Cmd.SET_GAME_MODE,
         payload = byteArrayOf(GameModeFeature.DUAL_DEVICE_CONNECTION.toByte(), if (enabled) 0x01 else 0x00)
+    )
+
+    /**
+     * Hi-Res writes use 0x18 as SEQ. The 0x8403 ACK only carries `[status]` (no feature id),
+     * but echoes the request SEQ, so this is what lets us attribute the ACK to Hi-Res
+     * instead of game mode / dual-device writes that share the same command.
+     */
+    const val HI_RES_SEQ = 0x18
+
+    /** Set Hi-Res: AA 09 00 00 03 04 18 02 00 18 [00/01] → ACK AA 08 00 00 03 84 18 01 00 00. */
+    fun hiResPacket(enabled: Boolean): ByteArray = OppoPackets.buildPacket(
+        cmd = Cmd.SET_GAME_MODE,
+        seq = HI_RES_SEQ,
+        payload = byteArrayOf(GameModeFeature.HI_RES.toByte(), if (enabled) 0x01 else 0x00)
+    )
+
+    /**
+     * Query Hi-Res only: AA 09 00 00 0D 01 00 02 00 01 18.
+     * Response 0x810D payload `[status=00, count=01, 18, state]`; parsed by [GameModeParser].
+     */
+    fun hiResQueryPacket(): ByteArray = OppoPackets.buildPacket(
+        cmd = Cmd.QUERY_STATUS,
+        seq = 0x00,
+        payload = byteArrayOf(0x01, GameModeFeature.HI_RES.toByte())
     )
 
     /**
@@ -782,7 +824,8 @@ object GameModeParser {
     data class Status(
         val mainEnabled: Boolean?,
         val lowLatencyEnabled: Boolean?,
-        val dualDeviceConnectionEnabled: Boolean? = null
+        val dualDeviceConnectionEnabled: Boolean? = null,
+        val hiResEnabled: Boolean? = null,
     )
 
     fun parseStatus(data: ByteArray): Status? {
@@ -805,6 +848,7 @@ object GameModeParser {
         var mainEnabled: Boolean? = null
         var lowLatencyEnabled: Boolean? = null
         var dualDeviceConnectionEnabled: Boolean? = null
+        var hiResEnabled: Boolean? = null
         for (i in payloadStart until minOf(payloadStart + payLen - 1, data.size - 1)) {
             val value = data[i + 1].toInt() and 0xFF
             if (value != 0x00 && value != 0x01) continue
@@ -812,10 +856,13 @@ object GameModeParser {
                 GameModeFeature.MAIN -> mainEnabled = value == 0x01
                 GameModeFeature.LOW_LATENCY -> lowLatencyEnabled = value == 0x01
                 GameModeFeature.DUAL_DEVICE_CONNECTION -> dualDeviceConnectionEnabled = value == 0x01
+                GameModeFeature.HI_RES -> hiResEnabled = value == 0x01
             }
         }
-        return if (mainEnabled != null || lowLatencyEnabled != null || dualDeviceConnectionEnabled != null) {
-            Status(mainEnabled, lowLatencyEnabled, dualDeviceConnectionEnabled)
+        return if (mainEnabled != null || lowLatencyEnabled != null ||
+            dualDeviceConnectionEnabled != null || hiResEnabled != null
+        ) {
+            Status(mainEnabled, lowLatencyEnabled, dualDeviceConnectionEnabled, hiResEnabled)
         } else {
             null
         }
@@ -831,6 +878,7 @@ object GameModeParser {
         var mainEnabled: Boolean? = null
         var lowLatencyEnabled: Boolean? = null
         var dualDeviceConnectionEnabled: Boolean? = null
+        var hiResEnabled: Boolean? = null
         for (j in 0 until count) {
             val index = payloadStart + 2 + j * 2
             val featureId = data[index].toInt() and 0xFF
@@ -839,13 +887,61 @@ object GameModeParser {
                 GameModeFeature.MAIN -> mainEnabled = enabled
                 GameModeFeature.LOW_LATENCY -> lowLatencyEnabled = enabled
                 GameModeFeature.DUAL_DEVICE_CONNECTION -> dualDeviceConnectionEnabled = enabled
+                GameModeFeature.HI_RES -> hiResEnabled = enabled
             }
         }
-        return if (mainEnabled != null || lowLatencyEnabled != null || dualDeviceConnectionEnabled != null) {
-            Status(mainEnabled, lowLatencyEnabled, dualDeviceConnectionEnabled)
+        return if (mainEnabled != null || lowLatencyEnabled != null ||
+            dualDeviceConnectionEnabled != null || hiResEnabled != null
+        ) {
+            Status(mainEnabled, lowLatencyEnabled, dualDeviceConnectionEnabled, hiResEnabled)
         } else {
             null
         }
+    }
+}
+
+object SwitchFeatureNotifyParser {
+    /**
+     * Parses the bud-initiated feature-switch push (cmd 0x0503, SEND_FEATURE_SW).
+     * Returns `null` when the packet is not such a push; an empty map when it is a push
+     * whose payload layout is not recognised (the caller logs the raw payload for it).
+     *
+     * The exact payload layout is not pinned down by the protocol record, so each plausible
+     * envelope is tried against the exact payload length, and only states 0/1 are accepted:
+     *  - `[status=00, count, (id, state)*count]`   (same envelope as the 0x810D response)
+     *  - `[count, (id, state)*count]`
+     *  - `[(id, state)*]`                          (bare, like 0x0504 / 0x0510)
+     *  - `[(id, len=01, state)*]`                  (TLV)
+     */
+    fun parse(packet: ByteArray): Map<Int, Boolean>? {
+        val command = CalibrationProtocol.commandOf(packet)
+        if (command != Cmd.FEATURE_SWITCH_NOTIFY && command != Cmd.FEATURE_SWITCH_NOTIFY_RESPONSE) return null
+        val payload = CalibrationProtocol.payloadOf(packet) ?: return emptyMap()
+        if (payload.size < 2) return emptyMap()
+
+        val u8 = { index: Int -> payload[index].toInt() and 0xFF }
+        val candidates = sequence<List<Pair<Int, Boolean>>?> {
+            if (u8(0) == 0) yield(readPairs(payload, start = 2, count = u8(1), stride = 2))
+            yield(readPairs(payload, start = 1, count = u8(0), stride = 2))
+            if (payload.size % 2 == 0) yield(readPairs(payload, start = 0, count = payload.size / 2, stride = 2))
+            if (payload.size % 3 == 0) yield(readPairs(payload, start = 0, count = payload.size / 3, stride = 3))
+        }
+        val pairs = candidates.firstOrNull { it != null }
+        return pairs?.toMap() ?: emptyMap()
+    }
+
+    private fun readPairs(payload: ByteArray, start: Int, count: Int, stride: Int): List<Pair<Int, Boolean>>? {
+        if (count <= 0 || payload.size != start + count * stride) return null
+        val result = ArrayList<Pair<Int, Boolean>>(count)
+        for (index in 0 until count) {
+            val offset = start + index * stride
+            val featureId = payload[offset].toInt() and 0xFF
+            if (stride == 3 && (payload[offset + 1].toInt() and 0xFF) != 1) return null
+            val state = payload[offset + stride - 1].toInt() and 0xFF
+            if (state != 0 && state != 1) return null
+            result += featureId to (state == 1)
+        }
+        return result
     }
 }
 
@@ -889,6 +985,7 @@ object SwitchFeatureSetParser {
                     GameModeFeature.MAIN,
                     GameModeFeature.LOW_LATENCY,
                     GameModeFeature.DUAL_DEVICE_CONNECTION,
+                    GameModeFeature.HI_RES,
                 ) && (value == 0x00 || value == 0x01)
             ) {
                 return FeatureValue(featureId, value)

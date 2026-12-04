@@ -1,9 +1,11 @@
 package moe.chenxy.oppopods.hook
 
 import android.annotation.SuppressLint
+import android.app.BroadcastOptions
 import android.app.StatusBarManager
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHeadset
+import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -14,7 +16,13 @@ import android.os.Handler
 import android.os.Looper
 import java.util.Optional
 import moe.chenxy.oppopods.BuildConfig
+import moe.chenxy.oppopods.bluetooth.EarphoneAddresses
+import moe.chenxy.oppopods.bluetooth.earphoneProfiles
+import moe.chenxy.oppopods.bluetooth.isLeAudioOnly
+import moe.chenxy.oppopods.bluetooth.isOppoEarphoneName
+import moe.chenxy.oppopods.bluetooth.queryConnectedEarphones
 import moe.chenxy.oppopods.config.ConfigManager
+import moe.chenxy.oppopods.hook.leaudio.LeAudioAddressLookup
 import moe.chenxy.oppopods.hook.leaudio.LeAudioVolumeLogic
 import moe.chenxy.oppopods.pods.RfcommController
 import moe.chenxy.oppopods.utils.SystemApisUtils.setIconVisibility
@@ -24,26 +32,43 @@ import moe.chenxy.oppopods.utils.miuiStrongToast.data.OppoPodsAction
 object HeadsetStateDispatcher : HookContext() {
     private const val TAG = "OppoPods"
     private const val LE_RFCOMM_SETTLE_DELAY_MS = 1800L
-    private const val ADAPTER_SERVICE_CLASS = "com.android.bluetooth.btservice.AdapterService"
-    private const val A2DP_SERVICE_CLASS = "com.android.bluetooth.a2dp.A2dpService"
-    private const val LE_AUDIO_SERVICE_CLASS = "com.android.bluetooth.le_audio.LeAudioService"
+    private const val ADAPTER_SERVICE = "com.android.bluetooth.btservice.AdapterService"
+    private const val A2DP_SERVICE = "com.android.bluetooth.a2dp.A2dpService"
+    private const val LE_AUDIO_SERVICE = "com.android.bluetooth.le_audio.LeAudioService"
 
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var adapterService: Context? = null
+    private val addressLookup by lazy {
+        runCatching { LeAudioAddressLookup(findClass(ADAPTER_SERVICE)) }.getOrNull()
+    }
+    private val getAdapterService by lazy {
+        runCatching { findMethod(ADAPTER_SERVICE, "getAdapterService") }.getOrNull()
+    }
+    private val getProfileAdapterService by lazy {
+        runCatching { findMethod("com.android.bluetooth.profile.ProfileService", "getAdapterService") }.getOrNull()
+    }
+
+    private fun activeAdapterService(): Context? =
+        runCatching { getAdapterService?.invoke(null) as? Context }.getOrNull() ?: adapterService
+
     private var appRequestReceiverRegistered = false
-    private var adapterService: Any? = null
+    private var checkedExistingConnection = false
+    private var hasAppConnectionRequest = false
     private var pendingLeConnectRunnable: Runnable? = null
 
     override fun onHook() {
         runCatching {
-            hookAfter(findMethod(ADAPTER_SERVICE_CLASS, "onCreate")) {
-                adapterService = instance
-                registerAppRequestReceiver(instance as? Context)
+            hookAfter(findMethod(ADAPTER_SERVICE, "onCreate")) {
+                adapterService = instance as? Context
+                registerAppRequestReceiver(adapterService)
             }
         }.onFailure {
             Log.w(TAG, "AdapterService.onCreate hook skipped", it)
         }
 
-        hookAfter(findMethodByParamCount(A2DP_SERVICE_CLASS, "handleConnectionStateChanged", 3)) {
+        hookAfter(findMethodByParamCount(A2DP_SERVICE, "handleConnectionStateChanged", 3)) {
             val currState = args[2] as Int
             val fromState = args[1] as Int
             val device = args[0] as BluetoothDevice?
@@ -53,21 +78,24 @@ object HeadsetStateDispatcher : HookContext() {
             }
             captureAdapterFromProfile(instance)
             handler.post {
-                val context = (instance as? ContextWrapper) ?: (adapterService as? Context) ?: return@post
+                val context = (instance as? ContextWrapper) ?: activeAdapterService() ?: return@post
+                if (adapterService == null) {
+                    adapterService = runCatching { getProfileAdapterService?.invoke(context) as? Context }.getOrNull()
+                }
                 registerAppRequestReceiver(context)
                 val oppoPod = isOppoPod(device, context)
                 Log.d(TAG, "A2DP Connection State: $currState, isOppoPod $oppoPod")
-                if (!oppoPod) return@post
+                if (!oppoPod || isAudioOnly(device)) return@post
 
                 val brDevice = resolveClassicPodDevice(device, context)
                 if (currState == BluetoothHeadset.STATE_CONNECTED) {
                     cancelPendingLeConnect()
-                    setHeadsetIconVisibility(context, true)
+                    showHeadsetIconIfConfigured(context)
                     connectRfcommIfNeeded(context, brDevice)
                 } else if (currState == BluetoothHeadset.STATE_DISCONNECTING || currState == BluetoothHeadset.STATE_DISCONNECTED) {
                     if (isPodConnectedOnAnyAudioProfile(device, context)) {
                         Log.d(TAG, "A2DP state=$currState on ${device.address}, keeping pod session alive (LE Audio active)")
-                        setHeadsetIconVisibility(context, true)
+                        showHeadsetIconIfConfigured(context)
                         return@post
                     }
                     handlePodFullyDisconnected(context, brDevice)
@@ -76,21 +104,22 @@ object HeadsetStateDispatcher : HookContext() {
         }
 
         runCatching {
-            hookAfter(findMethod(LE_AUDIO_SERVICE_CLASS, "deviceConnected", BluetoothDevice::class.java)) {
+            hookAfter(findMethod(LE_AUDIO_SERVICE, "deviceConnected", BluetoothDevice::class.java)) {
                 val device = args[0] as? BluetoothDevice ?: return@hookAfter
                 captureAdapterFromProfile(instance)
                 mainHandler.post {
-                    val context = (instance as? Context) ?: (adapterService as? Context) ?: return@post
+                    val context = (instance as? Context) ?: activeAdapterService() ?: return@post
                     registerAppRequestReceiver(context)
                     if (!isOppoPod(device, context)) return@post
 
-                    setHeadsetIconVisibility(context, true)
+                    showHeadsetIconIfConfigured(context)
+                    publishAddressMappings(context, readAddressMappings(context))
                     scheduleSettledLeRfcommConnect(context, device)
                 }
             }
             hookAfter(
                 findMethod(
-                    LE_AUDIO_SERVICE_CLASS,
+                    LE_AUDIO_SERVICE,
                     "deviceDisconnected",
                     BluetoothDevice::class.java,
                     Boolean::class.javaPrimitiveType!!,
@@ -99,7 +128,7 @@ object HeadsetStateDispatcher : HookContext() {
                 val device = args[0] as? BluetoothDevice ?: return@hookAfter
                 captureAdapterFromProfile(instance)
                 mainHandler.post {
-                    val context = (instance as? Context) ?: (adapterService as? Context) ?: return@post
+                    val context = (instance as? Context) ?: activeAdapterService() ?: return@post
                     if (!isOppoPod(device, context)) return@post
 
                     if (isPodConnectedOnAnyAudioProfile(device, context)) {
@@ -121,9 +150,10 @@ object HeadsetStateDispatcher : HookContext() {
         val runnable = Runnable {
             pendingLeConnectRunnable = null
             if (!isPodConnectedOnAnyAudioProfile(triggerDevice, context)) return@Runnable
-            val brDevice = resolveClassicPodDevice(triggerDevice, context)
-            if (brDevice.type == BluetoothDevice.DEVICE_TYPE_LE) {
-                Log.w(TAG, "Skip RFCOMM connect for LE-only address ${brDevice.address}: no Classic/Dual sibling resolved")
+            val brDevice = controlDevice(context, triggerDevice, fromLeAudioProfile = true)
+                ?: resolveClassicPodDevice(triggerDevice, context)
+            if (isAudioOnly(brDevice)) {
+                Log.w(TAG, "Skip RFCOMM connect for audio-only LE address ${brDevice.address}")
                 return@Runnable
             }
             connectRfcommIfNeeded(context, brDevice)
@@ -139,6 +169,7 @@ object HeadsetStateDispatcher : HookContext() {
     }
 
     private fun connectRfcommIfNeeded(context: Context, brDevice: BluetoothDevice) {
+        if (RfcommController.isTrackingPod(brDevice)) return
         val snapshot = RfcommController.currentStatusSnapshot()
         if (snapshot.address?.equals(brDevice.address, ignoreCase = true) == true &&
             (snapshot.connected || snapshot.connecting)
@@ -151,19 +182,29 @@ object HeadsetStateDispatcher : HookContext() {
     private fun handlePodFullyDisconnected(context: Context, brDevice: BluetoothDevice) {
         cancelPendingLeConnect()
         if (!hasAnyConnectedOppoAudioDevice(context)) {
-            setHeadsetIconVisibility(context, false)
+            val statusBarManager = context.getSystemService("statusbar") as? StatusBarManager
+            if (statusBarManager != null) {
+                // 断开时是模块自己隐藏图标，需绕过 ForceStatusBarHeadsetIconGuard 的拦截，避免图标残留。
+                ForceStatusBarHeadsetIconGuard.allowModuleHide()
+                statusBarManager.setIconVisibility("wireless_headset", false)
+            }
         }
-        val snapshot = RfcommController.currentStatusSnapshot()
-        if (snapshot.connected || snapshot.connecting || snapshot.reconnectPending || snapshot.address != null) {
-            if (snapshot.address == null || snapshot.address.equals(brDevice.address, ignoreCase = true)) {
+        if (RfcommController.isTrackingPod(brDevice)) {
+            RfcommController.disconnectedPod(context, brDevice)
+        } else {
+            val snapshot = RfcommController.currentStatusSnapshot()
+            if ((snapshot.connected || snapshot.connecting || snapshot.reconnectPending) &&
+                snapshot.address?.equals(brDevice.address, ignoreCase = true) == true
+            ) {
                 RfcommController.disconnectedPod(context, brDevice)
             }
         }
     }
 
-    private fun setHeadsetIconVisibility(context: Context, visible: Boolean) {
+    private fun showHeadsetIconIfConfigured(context: Context) {
+        if (!ConfigManager.forceHeadsetIcon()) return
         val statusBarManager = context.getSystemService("statusbar") as? StatusBarManager ?: return
-        statusBarManager.setIconVisibility("wireless_headset", visible)
+        statusBarManager.setIconVisibility("wireless_headset", true)
     }
 
     private fun registerAppRequestReceiver(context: Context?) {
@@ -174,22 +215,46 @@ object HeadsetStateDispatcher : HookContext() {
                 when (intent?.action) {
                     OppoPodsAction.ACTION_PODS_UI_INIT,
                     OppoPodsAction.ACTION_REFRESH_STATUS -> {
-                        context.sendBroadcast(Intent(OppoPodsAction.ACTION_MODULE_BLUETOOTH_SERVICE_ALIVE).apply {
-                            setPackage(BuildConfig.APPLICATION_ID)
-                            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-                        })
+                        publishAddressMappings(context, readAddressMappings(context))
+                        if (!checkedExistingConnection) discoverExistingConnection(context)
                     }
                     OppoPodsAction.ACTION_CONNECT_POD_REQUEST -> {
-                        val device = intent.getParcelableExtra("device", BluetoothDevice::class.java) ?: return
-                        val target = resolveClassicPodDevice(device, context)
-                        Log.d(TAG, "connect request from app device=${device.name}/${device.address} -> ${target.address}")
-                        RfcommController.connectPod(context, target, prefs, appRequested = true)
+                        val incoming = intent.getParcelableExtra("device", BluetoothDevice::class.java) ?: return
+                        val device = controlDevice(context, incoming)
+                            ?: resolveClassicPodDevice(incoming, context).takeUnless { isAudioOnly(it) }
+                        if (device == null) {
+                            publishAddressMappings(context, EarphoneAddresses.decode(listOf(incoming.address)))
+                            context.sendBroadcast(Intent(OppoPodsAction.ACTION_PODS_CONNECTION_STATE_CHANGED).apply {
+                                setPackage(BuildConfig.APPLICATION_ID)
+                                putExtra("state", "error")
+                                putExtra("address", incoming.address)
+                            })
+                            return
+                        }
+                        if (device.address != incoming.address) {
+                            val resolved = EarphoneAddresses.decode(listOf("${incoming.address}=${device.address}"))
+                            publishAddressMappings(context, resolved)
+                        }
+                        hasAppConnectionRequest = true
+                        checkedExistingConnection = true
+                        Log.d(TAG, "connect request from app device=${device.name}/${device.address}")
+                        RfcommController.connectPod(context, device, prefs, appRequested = true)
                     }
                     OppoPodsAction.ACTION_DISCONNECT_POD_REQUEST -> {
-                        val device = intent.getParcelableExtra("device", BluetoothDevice::class.java) ?: return
-                        val target = resolveClassicPodDevice(device, context)
-                        Log.d(TAG, "disconnect request from app device=${device.name}/${device.address} -> ${target.address}")
-                        RfcommController.disconnectedPod(context, target)
+                        val incoming = intent.getParcelableExtra("device", BluetoothDevice::class.java) ?: return
+                        val device = if (RfcommController.isTrackingPod(incoming)) {
+                            incoming
+                        } else {
+                            controlDevice(context, incoming)
+                                ?: resolveClassicPodDevice(incoming, context).takeUnless { isAudioOnly(it) }
+                                ?: return
+                        }
+                        hasAppConnectionRequest = true
+                        checkedExistingConnection = true
+                        Log.d(TAG, "disconnect request from app device=${device.name}/${device.address}")
+                        if (RfcommController.isTrackingPod(device)) {
+                            RfcommController.disconnectedPod(context, device)
+                        }
                     }
                 }
             }
@@ -202,19 +267,98 @@ object HeadsetStateDispatcher : HookContext() {
         appRequestReceiverRegistered = true
     }
 
+    private fun discoverExistingConnection(context: Context) {
+        val requestedProfiles = earphoneProfiles.map { profile ->
+            queryConnectedEarphones(context, profile) { devices ->
+                if (!hasAppConnectionRequest && !RfcommController.isTrackingPod()) {
+                    devices.asSequence().mapNotNull { candidate ->
+                        controlDevice(context, candidate, fromLeAudioProfile = profile == BluetoothProfile.LE_AUDIO)
+                            ?: resolveClassicPodDevice(candidate, context).takeUnless { isAudioOnly(it) }
+                    }.firstOrNull { isOppoPod(it, context) }?.let { device ->
+                        RfcommController.connectPod(context, device, prefs, appRequested = true)
+                    }
+                }
+            }
+        }
+        checkedExistingConnection = requestedProfiles.any { it }
+    }
+
+    private fun publishAddressMappings(context: Context, addresses: EarphoneAddresses) {
+        val response = Intent(OppoPodsAction.ACTION_MODULE_BLUETOOTH_SERVICE_ALIVE).apply {
+            setPackage(BuildConfig.APPLICATION_ID)
+            putStringArrayListExtra(OppoPodsAction.EXTRA_LE_AUDIO_ADDRESSES, ArrayList(addresses.encode()))
+            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+        }
+        val options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true)
+        context.sendBroadcast(response, null, options.toBundle())
+    }
+
+    private fun readAddressMappings(context: Context): EarphoneAddresses {
+        val service = activeAdapterService()
+        val lookup = addressLookup
+        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
+        val bonded = runCatching { adapter?.bondedDevices.orEmpty() }.getOrDefault(emptySet())
+        val audioOnly = bonded.filter(::isAudioOnly).mapTo(mutableSetOf()) { it.address }
+        val direct = bonded.mapNotNull { device ->
+            val classic = lookup?.classicDevice(service, device.address) ?: return@mapNotNull null
+            if (classic.address == device.address || isAudioOnly(classic)) null else device.address to classic.address
+        }.toMap()
+        val classicAddresses = direct.values + bonded.filter {
+            it.address !in direct && it.address !in audioOnly &&
+                (it.type == BluetoothDevice.DEVICE_TYPE_CLASSIC || it.type == BluetoothDevice.DEVICE_TYPE_DUAL)
+        }.map { it.address }
+        val (persistedGroups, _) = loadPersistedLeGroups(context)
+        val bondedByNorm = bonded.associateBy { LeAudioVolumeLogic.normalizeAddress(it.address) }
+        val entries = buildList {
+            addAll(audioOnly)
+            direct.forEach { (le, classic) -> add("$le=$classic") }
+            for (address in classicAddresses.distinct()) {
+                lookup?.leDevices(service, address).orEmpty().forEach { le ->
+                    if (le.address !in direct) add("${le.address}=$address")
+                }
+                val normClassic = LeAudioVolumeLogic.normalizeAddress(address)
+                persistedGroups[normClassic].orEmpty().forEach { siblingAddr ->
+                    val siblingDev = bondedByNorm[siblingAddr]
+                    if (siblingAddr != normClassic && (siblingDev == null || isAudioOnly(siblingDev))) {
+                        add("$siblingAddr=$address")
+                    }
+                }
+            }
+        }
+        return EarphoneAddresses.decode(entries)
+    }
+
+    private fun isAudioOnly(device: BluetoothDevice, fromLeAudioProfile: Boolean = false): Boolean =
+        addressLookup?.isAudioOnly(device, fromLeAudioProfile) ?: device.isLeAudioOnly(fromLeAudioProfile)
+
+    private fun controlDevice(
+        context: Context,
+        device: BluetoothDevice,
+        fromLeAudioProfile: Boolean = false,
+    ): BluetoothDevice? {
+        val direct = addressLookup?.classicDevice(activeAdapterService(), device.address)
+        if (direct != null && direct.address != device.address && !isAudioOnly(direct)) return direct
+
+        val address = readAddressMappings(context).controlAddress(device.address) ?: return null
+        if (address == device.address) return device.takeUnless { isAudioOnly(it, fromLeAudioProfile) }
+        val main = context.getSystemService(BluetoothManager::class.java)?.adapter?.getRemoteDevice(address)
+        return main?.takeUnless { isAudioOnly(it) }
+    }
+
     private fun captureAdapterFromProfile(profileInstance: Any?) {
         if (adapterService != null || profileInstance == null) return
-        adapterService = runCatching { getObjectField(profileInstance, "mAdapterService") }.getOrNull()
+        adapterService = (runCatching { getObjectField(profileInstance, "mAdapterService") as? Context }.getOrNull())
+            ?: (runCatching { getProfileAdapterService?.invoke(profileInstance) as? Context }.getOrNull())
     }
 
     private fun a2dpService(): Any? = serviceFromAdapter("getA2dpService")
-        ?: staticService(A2DP_SERVICE_CLASS, "getA2dpService")
+        ?: staticService(A2DP_SERVICE, "getA2dpService")
 
     private fun leAudioService(): Any? = serviceFromAdapter("getLeAudioService")
-        ?: staticService(LE_AUDIO_SERVICE_CLASS, "getLeAudioService")
+        ?: staticService(LE_AUDIO_SERVICE, "getLeAudioService")
 
     private fun serviceFromAdapter(getter: String): Any? =
-        invokeQuiet(adapterService, getter).let { if (it is Optional<*>) it.orElse(null) else it }
+        invokeQuiet(activeAdapterService(), getter).let { if (it is Optional<*>) it.orElse(null) else it }
 
     private fun staticService(className: String, getter: String): Any? = runCatching {
         findClass(className).getDeclaredMethod(getter).apply { isAccessible = true }.invoke(null)
@@ -261,10 +405,10 @@ object HeadsetStateDispatcher : HookContext() {
     }
 
     private fun resolvePodSiblings(device: BluetoothDevice, context: Context?): List<BluetoothDevice> {
-        val adapter = adapterService
+        val adapter = activeAdapterService()
         val lea = leAudioService()
-        val br = invokeQuiet(adapter, "findBrDevice", device.address) as? BluetoothDevice
-        val mappedLe = asDeviceList(invokeQuiet(adapter, "findLeAudioDevices", (br ?: device).address))
+        val br = addressLookup?.classicDevice(adapter, device.address)
+        val mappedLe = addressLookup?.leDevices(adapter, (br ?: device).address).orEmpty()
         val gid = invokeQuiet(lea, "getGroupId", device) as? Int ?: -1
         val leaMembers = if (gid >= 0) {
             asDeviceList(invokeQuiet(lea, "getGroupDevices", gid))
@@ -288,17 +432,16 @@ object HeadsetStateDispatcher : HookContext() {
             .toSet()
 
         siblings.firstOrNull { sibling ->
-            sibling.type != BluetoothDevice.DEVICE_TYPE_LE &&
+            !isAudioOnly(sibling) &&
                 LeAudioVolumeLogic.normalizeAddress(sibling.address).let { it != null && (it == savedClassic || it in selected) }
         }?.let { return it }
 
-        siblings.firstOrNull { it.type != BluetoothDevice.DEVICE_TYPE_LE }?.let { return it }
+        siblings.firstOrNull { !isAudioOnly(it) }?.let { return it }
 
         if (savedClassic != null) {
-            val bonded = asDeviceList(invokeQuiet(adapterService, "getBondedDevices"))
+            val bonded = asDeviceList(invokeQuiet(activeAdapterService(), "getBondedDevices"))
             bonded.firstOrNull {
-                it.type != BluetoothDevice.DEVICE_TYPE_LE &&
-                    LeAudioVolumeLogic.normalizeAddress(it.address) == savedClassic
+                !isAudioOnly(it) && LeAudioVolumeLogic.normalizeAddress(it.address) == savedClassic
             }?.let { return it }
         }
         return device
@@ -325,12 +468,9 @@ object HeadsetStateDispatcher : HookContext() {
         return asDeviceList(invokeQuiet(leAudioService(), "getConnectedDevices")).any { isOppoPod(it, context) }
     }
 
-    /**
-     * Detect OPPO earphones across Classic and secondary LE Audio buds, falling back to sibling
-     * Classic/Dual device names and user-configured OPPO LE Audio device addresses when a secondary
-     * LE-only bud has no cached GAP name yet.
-     */
-    fun isOppoPod(device: BluetoothDevice, context: Context? = null): Boolean {
+    fun isOppoPod(device: BluetoothDevice): Boolean = isOppoPod(device, null)
+
+    fun isOppoPod(device: BluetoothDevice, context: Context?): Boolean {
         if (hasOppoName(device)) return true
         val siblings = resolvePodSiblings(device, context)
         if (siblings.any(::hasOppoName)) return true
@@ -347,6 +487,6 @@ object HeadsetStateDispatcher : HookContext() {
 
     private fun hasOppoName(device: BluetoothDevice): Boolean {
         val name = runCatching { device.name ?: device.alias }.getOrNull() ?: return false
-        return name.contains("oppo", ignoreCase = true)
+        return isOppoEarphoneName(name)
     }
 }

@@ -25,8 +25,8 @@ import moe.chenxy.oppopods.R
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Checkbox
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.overlay.OverlayDialog
+import moe.chenxy.oppopods.ui.components.AppearanceButton
+import moe.chenxy.oppopods.ui.components.AppearanceDialog
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 data class RestartScope(
@@ -45,7 +45,7 @@ fun RestartScopeDialog(
         mutableStateOf(scopes.map { it.packageName }.toSet())
     }
 
-    OverlayDialog(
+    AppearanceDialog(
         title = stringResource(R.string.restart_scope_title),
         summary = stringResource(R.string.restart_scope_summary),
         show = show,
@@ -74,12 +74,12 @@ fun RestartScopeDialog(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            TextButton(
+            AppearanceButton(
                 text = stringResource(R.string.cancel),
                 onClick = onDismissRequest,
                 modifier = Modifier.weight(1f),
             )
-            TextButton(
+            AppearanceButton(
                 text = stringResource(R.string.confirm),
                 onClick = { onConfirm(selectedPackages.toList()) },
                 modifier = Modifier.weight(1f),

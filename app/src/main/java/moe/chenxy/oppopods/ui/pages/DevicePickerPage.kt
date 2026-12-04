@@ -1,6 +1,5 @@
 package moe.chenxy.oppopods.ui.pages
 
-import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
@@ -9,9 +8,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageManager
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,64 +34,53 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
-import androidx.core.content.ContextCompat
 import moe.chenxy.oppopods.R
+import moe.chenxy.oppopods.bluetooth.EarphoneAddresses
+import moe.chenxy.oppopods.bluetooth.isLeAudioOnly
+import moe.chenxy.oppopods.bluetooth.isOppoEarphoneName
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.Card
+import moe.chenxy.oppopods.ui.components.AppearanceCard
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.basic.TextField
-import top.yukonga.miuix.kmp.overlay.OverlayDialog
+import moe.chenxy.oppopods.ui.components.AppearanceButton
+import moe.chenxy.oppopods.ui.components.AppearanceTextField
+import moe.chenxy.oppopods.ui.components.AppearanceDialog
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Add
 import top.yukonga.miuix.kmp.icon.extended.Close
-import top.yukonga.miuix.kmp.theme.LocalDismissState
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.window.WindowDialog
 
 @SuppressLint("MissingPermission")
 @Composable
-fun DevicePickerPage(
-    connectedDeviceName: String = "",
+internal fun DevicePickerPage(
+    modifier: Modifier = Modifier,
+    earphoneAddresses: EarphoneAddresses,
+    hasPermission: Boolean,
+    onRequestPermission: () -> Unit,
+    showMacDialog: Boolean,
+    onDismissMacDialog: () -> Unit,
     connectedDeviceAddress: String = "",
     connectingDeviceAddress: String? = null,
-    showConnectError: Boolean = false,
     contentPadding: PaddingValues = PaddingValues(0.dp),
     bottomContentPadding: Dp = 16.dp,
     onDeviceSelected: (BluetoothDevice) -> Unit,
     onConnectedDeviceClick: () -> Unit = {},
-    onDeviceDisconnect: (BluetoothDevice) -> Unit = {},
-    onDismissConnectError: () -> Unit = {},
+    onDeviceDisconnect: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
-    var hasPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(
-                context, Manifest.permission.BLUETOOTH_CONNECT
-            ) == PackageManager.PERMISSION_GRANTED
-        )
-    }
-    val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted -> hasPermission = granted }
-
-    val showMacDialog = remember { mutableStateOf(false) }
     var macInput by remember { mutableStateOf("") }
     var bluetoothRefreshToken by remember { mutableStateOf(0) }
 
     LaunchedEffect(Unit) {
         if (!hasPermission) {
-            permissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+            onRequestPermission()
         }
     }
 
@@ -103,7 +88,8 @@ fun DevicePickerPage(
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED ||
-                    intent?.action == BluetoothDevice.ACTION_BOND_STATE_CHANGED
+                    intent?.action == BluetoothDevice.ACTION_BOND_STATE_CHANGED ||
+                    intent?.action == BluetoothDevice.ACTION_UUID
                 ) {
                     bluetoothRefreshToken++
                 }
@@ -112,6 +98,7 @@ fun DevicePickerPage(
         context.registerReceiver(receiver, IntentFilter().apply {
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_UUID)
         }, Context.RECEIVER_EXPORTED)
         onDispose {
             runCatching { context.unregisterReceiver(receiver) }
@@ -123,11 +110,9 @@ fun DevicePickerPage(
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(stringResource(R.string.bt_permission_required))
                 Spacer(Modifier.height(16.dp))
-                TextButton(
+                AppearanceButton(
                     text = stringResource(R.string.grant_permission),
-                    onClick = {
-                        permissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
-                    }
+                    onClick = onRequestPermission,
                 )
             }
         }
@@ -137,86 +122,62 @@ fun DevicePickerPage(
     val btManager = context.getSystemService(BluetoothManager::class.java)
     val adapter = btManager?.adapter
     val bluetoothEnabled = adapter?.isEnabled == true
-    val pairedDevices = remember(hasPermission, bluetoothEnabled, bluetoothRefreshToken) {
-        if (!bluetoothEnabled) emptyList() else adapter?.bondedDevices?.toList()?.sortedByDescending {
-            it.name?.contains("oppo", ignoreCase = true) == true
-        } ?: emptyList()
+    val pairedDevices = remember(hasPermission, bluetoothEnabled, bluetoothRefreshToken, earphoneAddresses) {
+        val bonded = adapter?.takeIf { bluetoothEnabled }?.bondedDevices.orEmpty()
+        earphoneAddresses.controlDevices(bonded.filterNot { it.isLeAudioOnly() }) { it.address }
+            .sortedByDescending { isOppoEarphoneName(it.name) }
     }
 
-    Box(Modifier.fillMaxSize()) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(
-                start = 12.dp,
-                top = contentPadding.calculateTopPadding() + 12.dp,
-                end = 12.dp,
-                bottom = bottomContentPadding + 12.dp,
-            ),
-        ) {
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = 12.dp,
+            top = contentPadding.calculateTopPadding() + 12.dp,
+            end = 12.dp,
+            bottom = bottomContentPadding + 12.dp,
+        ),
+    ) {
+        if (pairedDevices.isEmpty()) {
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 24.dp),
+                    contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        stringResource(R.string.select_device),
-                        color = MiuixTheme.colorScheme.onBackground,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(onClick = { showMacDialog.value = true }) {
-                        Icon(
-                            imageVector = MiuixIcons.Add,
-                            contentDescription = stringResource(R.string.input_mac_manually),
-                        )
-                    }
-                }
-            }
-            if (pairedDevices.isEmpty()) {
-                item {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 24.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = stringResource(
-                                if (bluetoothEnabled) R.string.no_paired_devices else R.string.bluetooth_disabled
-                            ),
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                }
-            }
-            if (bluetoothEnabled) {
-                items(pairedDevices, key = { it.address }) { device ->
-                    val connected = device.address == connectedDeviceAddress || (
-                        connectedDeviceAddress.isBlank() &&
-                            connectedDeviceName.isNotBlank() &&
-                            device.name == connectedDeviceName
-                    )
-                    DeviceRow(
-                        title = device.name ?: stringResource(R.string.unknown_device),
-                        summary = device.address,
-                        connected = connected,
-                        connecting = device.address == connectingDeviceAddress,
-                        onClick = { if (connected) onConnectedDeviceClick() else onDeviceSelected(device) },
-                        onDisconnect = { onDeviceDisconnect(device) },
+                        text = stringResource(
+                            if (bluetoothEnabled) R.string.no_paired_devices else R.string.bluetooth_disabled
+                        ),
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
             }
         }
-
+        if (bluetoothEnabled) {
+            items(pairedDevices, key = { earphoneAddresses.canonical(it.address) }) { device ->
+                val address = earphoneAddresses.canonical(device.address)
+                val connected = address == connectedDeviceAddress
+                DeviceRow(
+                    title = device.name ?: stringResource(R.string.unknown_device),
+                    summary = address,
+                    connected = connected,
+                    connecting = address == connectingDeviceAddress,
+                    onClick = { if (connected) onConnectedDeviceClick() else onDeviceSelected(device) },
+                    onDisconnect = { onDeviceDisconnect(address) },
+                )
+            }
+        }
     }
 
-    OverlayDialog(
+    AppearanceDialog(
         title = stringResource(R.string.input_mac_title),
-        show = showMacDialog.value,
-        onDismissRequest = { showMacDialog.value = false },
+        show = showMacDialog,
+        onDismissRequest = onDismissMacDialog,
     ) {
-        TextField(
+        AppearanceTextField(
             value = macInput,
             onValueChange = { macInput = it.uppercase() },
             modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
@@ -225,20 +186,20 @@ fun DevicePickerPage(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            TextButton(
+            AppearanceButton(
                 text = stringResource(R.string.cancel),
-                onClick = { showMacDialog.value = false },
+                onClick = { onDismissMacDialog() },
                 modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(4.dp))
-            TextButton(
+            AppearanceButton(
                 text = stringResource(R.string.connect),
                 onClick = {
                     val mac = macInput.trim()
                     if (BluetoothAdapter.checkBluetoothAddress(mac)) {
                         val device = adapter?.getRemoteDevice(mac)
                         if (device != null) {
-                            showMacDialog.value = false
+                            onDismissMacDialog()
                             onDeviceSelected(device)
                         }
                     }
@@ -248,21 +209,6 @@ fun DevicePickerPage(
             )
         }
     }
-
-    WindowDialog(
-        title = stringResource(R.string.connect_failed),
-        show = showConnectError,
-        onDismissRequest = onDismissConnectError,
-    ) {
-        val dismiss = LocalDismissState.current
-        TextButton(
-            text = stringResource(R.string.confirm),
-            onClick = { dismiss?.invoke() },
-            modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.textButtonColorsPrimary(),
-        )
-    }
-
 }
 
 @Composable
@@ -274,7 +220,7 @@ private fun DeviceRow(
     onClick: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
-    Card(
+    AppearanceCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(bottom = 8.dp)

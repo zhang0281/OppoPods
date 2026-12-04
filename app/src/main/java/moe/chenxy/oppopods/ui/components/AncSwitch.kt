@@ -11,7 +11,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,6 +18,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -32,14 +33,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import moe.chenxy.oppopods.R
 import moe.chenxy.oppopods.pods.NoiseControlMode
 import moe.chenxy.oppopods.pods.isNoiseCancellation
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TabRowWithContour
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.SinkFeedback
 import top.yukonga.miuix.kmp.utils.pressable
@@ -54,14 +54,10 @@ fun AncSwitch(
     compact: Boolean = false,
     adaptiveModeEnabled: Boolean = true,
     transparencyVocalEnhancement: Boolean = false,
-    onTransparencyVocalEnhancementChange: ((Boolean) -> Unit)? = null
+    onTransparencyVocalEnhancementChange: ((Boolean) -> Unit)? = null,
+    enabled: Boolean = true,
 ) {
     val verticalPadding = if (compact) 8.dp else 16.dp
-    val tabMinWidth = 0.dp
-    val tabMaxWidth = if (compact) 72.dp else 98.dp
-    val tabHeight = if (compact) 38.dp else 45.dp
-    val tabSpacing = if (compact) 4.dp else 9.dp
-    val tabOuterPadding = if (compact) 8.dp else 12.dp
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -78,7 +74,8 @@ fun AncSwitch(
                 isSelected = ancStatus.isNoiseCancellation(),
                 onClick = { onAncModeChange(NoiseControlMode.NOISE_CANCELLATION) },
                 modifier = Modifier.weight(1f),
-                compact = compact
+                compact = compact,
+                enabled = enabled,
             )
             // Adaptive模式按钮：仅当设置中启用Adaptive模式时显示
             if (adaptiveModeEnabled) {
@@ -89,7 +86,8 @@ fun AncSwitch(
                     isSelected = ancStatus == NoiseControlMode.ADAPTIVE,
                     onClick = { onAncModeChange(NoiseControlMode.ADAPTIVE) },
                     modifier = Modifier.weight(1f),
-                    compact = compact
+                    compact = compact,
+                    enabled = enabled,
                 )
             }
             AncButton(
@@ -99,7 +97,8 @@ fun AncSwitch(
                 isSelected = ancStatus == NoiseControlMode.TRANSPARENCY,
                 onClick = { onAncModeChange(NoiseControlMode.TRANSPARENCY) },
                 modifier = Modifier.weight(1f),
-                compact = compact
+                compact = compact,
+                enabled = enabled,
             )
             AncButton(
                 offIconRes = R.drawable.ic_closeanc_off,
@@ -108,7 +107,8 @@ fun AncSwitch(
                 isSelected = ancStatus == NoiseControlMode.OFF,
                 onClick = { onAncModeChange(NoiseControlMode.OFF) },
                 modifier = Modifier.weight(1f),
-                compact = compact
+                compact = compact,
+                enabled = enabled,
             )
         }
 
@@ -126,26 +126,21 @@ fun AncSwitch(
                 NoiseControlMode.NOISE_CANCELLATION_DEEP -> 3
                 else -> null
             }
-            val smartName = stringResource(R.string.noise_cancellation_smart)
             val tabs = listOf(
-                smartName,
+                stringResource(R.string.noise_cancellation_smart),
                 stringResource(R.string.noise_cancellation_light),
                 stringResource(R.string.noise_cancellation_medium),
                 stringResource(R.string.noise_cancellation_deep)
             )
 
-            AncStrengthTabRow(
-                tabs = tabs,
+            NoiseControlTabs(
+                tabs = tabs.mapIndexed { index, label ->
+                    if (isSmart && index == smartLevelIndex) "$label •" else label
+                },
                 selectedTabIndex = modes.indexOf(ancStatus).takeIf { it >= 0 } ?: 0,
-                assistHighlightedIndex = if (isSmart) smartLevelIndex else null,
                 onTabSelected = { onAncModeChange(modes[it]) },
                 compact = compact,
-                minWidth = tabMinWidth,
-                tabMaxWidth = tabMaxWidth,
-                height = tabHeight,
-                itemSpacing = tabSpacing,
-                outerPadding = tabOuterPadding,
-                topPadding = if (compact) 8.dp else 16.dp
+                enabled = enabled,
             )
         }
 
@@ -154,120 +149,50 @@ fun AncSwitch(
                 stringResource(R.string.transparency_title),
                 stringResource(R.string.transparency_vocal_enhancement)
             )
-            ResponsiveAncTabRow(
+            NoiseControlTabs(
                 tabs = tabs,
                 selectedTabIndex = if (transparencyVocalEnhancement) 1 else 0,
                 onTabSelected = { onTransparencyVocalEnhancementChange(it == 1) },
                 compact = compact,
-                minWidth = tabMinWidth,
-                tabMaxWidth = tabMaxWidth,
-                height = tabHeight,
-                itemSpacing = tabSpacing,
-                outerPadding = tabOuterPadding
+                enabled = enabled,
             )
         }
     }
 }
 
 @Composable
-private fun AncStrengthTabRow(
+private fun NoiseControlTabs(
     tabs: List<String>,
     selectedTabIndex: Int,
-    assistHighlightedIndex: Int?,
     onTabSelected: (Int) -> Unit,
     compact: Boolean,
-    minWidth: Dp,
-    tabMaxWidth: Dp,
-    height: Dp,
-    itemSpacing: Dp,
-    outerPadding: Dp,
-    topPadding: Dp
+    enabled: Boolean,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = if (compact) 8.dp else 12.dp)
+            .padding(top = if (compact) 8.dp else 16.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxWidth()
-            .padding(top = topPadding),
-        contentAlignment = Alignment.Center
-    ) {
-        val rowModifier = Modifier
-            .padding(horizontal = outerPadding)
-            .fillMaxWidth(if (maxWidth >= 480.dp) 0.8f else 1f)
-
-        TabRowWithContour(
-            tabs = tabs.map { "" },
-            selectedTabIndex = selectedTabIndex,
-            onTabSelected = onTabSelected,
-            modifier = rowModifier,
-            minWidth = minWidth,
-            maxWidth = tabMaxWidth,
-            height = height,
-            itemSpacing = itemSpacing
-        )
-
-        Row(
-            modifier = rowModifier.height(height),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            tabs.forEachIndexed { index, tab ->
-                val isSelected = index == selectedTabIndex
-                val isAssistHighlighted = index == assistHighlightedIndex && !isSelected
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(height),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = tab,
-                        fontSize = if (compact) 13.sp else 14.sp,
-                        fontWeight = if (isSelected || isAssistHighlighted) FontWeight.SemiBold else FontWeight.Medium,
-                        color = when {
-                            isSelected -> MiuixTheme.colorScheme.primary
-                            isAssistHighlighted -> MiuixTheme.colorScheme.primary.copy(alpha = 0.72f)
-                            else -> MiuixTheme.colorScheme.onBackground
-                        }
-                    )
-                }
-
-                if (index != tabs.lastIndex) {
-                    Spacer(modifier = Modifier.size(itemSpacing))
+        val height = if (compact) 38.dp else 45.dp
+        val tabsModifier = Modifier.widthIn(max = if (compact) 288.dp else 392.dp).fillMaxWidth()
+        if (enabled) {
+            AppearanceTabs(
+                tabs = tabs,
+                selectedIndex = selectedTabIndex,
+                onSelect = onTabSelected,
+                modifier = tabsModifier,
+                height = height,
+                inTopBar = false,
+            )
+        } else {
+            Row(tabsModifier.heightIn(min = height), verticalAlignment = Alignment.CenterVertically) {
+                tabs.forEach { label ->
+                    Text(label, modifier = Modifier.weight(1f), textAlign = TextAlign.Center)
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun ResponsiveAncTabRow(
-    tabs: List<String>,
-    selectedTabIndex: Int,
-    onTabSelected: (Int) -> Unit,
-    compact: Boolean,
-    minWidth: Dp,
-    tabMaxWidth: Dp,
-    height: Dp,
-    itemSpacing: Dp,
-    outerPadding: Dp,
-    topPadding: Dp = if (compact) 8.dp else 16.dp
-) {
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = topPadding),
-        contentAlignment = Alignment.Center
-    ) {
-        TabRowWithContour(
-            tabs = tabs,
-            selectedTabIndex = selectedTabIndex,
-            onTabSelected = onTabSelected,
-            modifier = Modifier
-                .padding(horizontal = outerPadding)
-                .fillMaxWidth(if (maxWidth >= 480.dp) 0.8f else 1f),
-            minWidth = minWidth,
-            maxWidth = tabMaxWidth,
-            height = height,
-            itemSpacing = itemSpacing
-        )
     }
 }
 
@@ -279,14 +204,14 @@ private fun AncButton(
     isSelected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    compact: Boolean = false
+    compact: Boolean = false,
+    enabled: Boolean,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val boxSize = if (compact) 40.dp else 60.dp
-    val iconSize = if (compact) (if (isSelected) 40.dp else 32.dp) else (if (isSelected) 60.dp else 48.dp)
 
     val textColor by animateColorAsState(
-        targetValue = if (isSelected) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onBackground,
+        targetValue = if (enabled && isSelected) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onBackground,
         animationSpec = tween(ANIM_DURATION),
         label = "anc_text_color"
     )
@@ -294,15 +219,15 @@ private fun AncButton(
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
-            .pressable(interactionSource = interactionSource, indication = SinkFeedback())
-            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .then(if (enabled) Modifier.pressable(interactionSource = interactionSource, indication = SinkFeedback()) else Modifier)
+            .clickable(enabled = enabled, interactionSource = interactionSource, indication = null, onClick = onClick)
     ) {
         Box(
             modifier = Modifier.size(boxSize),
             contentAlignment = Alignment.Center
         ) {
             Crossfade(
-                targetState = isSelected,
+                targetState = enabled && isSelected,
                 animationSpec = tween(ANIM_DURATION),
                 label = "anc_icon"
             ) { selected ->

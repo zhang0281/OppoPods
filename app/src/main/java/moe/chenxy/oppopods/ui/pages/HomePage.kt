@@ -17,9 +17,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -28,16 +33,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.pm.PackageInfoCompat
 import io.github.libxposed.service.XposedService
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import moe.chenxy.oppopods.BuildConfig
 import moe.chenxy.oppopods.R
-import moe.chenxy.oppopods.ui.components.AppIcons
-import top.yukonga.miuix.kmp.basic.Card
+import moe.chenxy.oppopods.ui.LocalAppearance
+import moe.chenxy.oppopods.ui.components.AppearanceCard
+import moe.chenxy.oppopods.ui.dialogs.SupportDevelopmentDialog
 import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.basic.ArrowRight
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.PressFeedbackType
 
@@ -56,6 +60,7 @@ fun HomePage(
     val context = LocalContext.current
     val systemInfo = remember { homeSystemInfo(context) }
     val active = remember(xposedService) { hasRequiredBluetoothScopes(xposedService) }
+    var showSupportDialog by remember { mutableStateOf(false) }
     val inactiveSummary = if (xposedService == null) {
         "等待 LSPosed 服务连接"
     } else {
@@ -86,7 +91,15 @@ fun HomePage(
         item {
             InfoCard(systemInfo = systemInfo, xposedService = xposedService)
         }
+        item {
+            SupportDevelopmentCard(onClick = { showSupportDialog = true })
+        }
     }
+
+    SupportDevelopmentDialog(
+        show = showSupportDialog,
+        onDismissRequest = { showSupportDialog = false },
+    )
 }
 
 @Composable
@@ -137,12 +150,16 @@ private fun StatusCard(active: Boolean, inactiveSummary: String, bluetoothServic
         serviceTimeout -> Color(0xFFFF9F0A)
         else -> Color(0xFF36D167)
     }
+    val appearance = LocalAppearance.current
+    val transparent = appearance.glassEnabled && appearance.cardGlass.enabled
+    val titleColor = if (transparent) MiuixTheme.colorScheme.onSurface else Color(0xFF101010)
     val statusBackground = when {
+        transparent -> Color.Transparent
         !active -> Color(0xFFFFE5E3)
         serviceTimeout -> Color(0xFFFFF0D7)
         else -> Color(0xFFDFFAE4)
     }
-    Card(
+    AppearanceCard(
         modifier = modifier,
         colors = CardDefaults.defaultColors(color = statusBackground),
         pressFeedbackType = PressFeedbackType.Tilt,
@@ -150,12 +167,12 @@ private fun StatusCard(active: Boolean, inactiveSummary: String, bluetoothServic
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             Box(
-                modifier = Modifier.fillMaxSize().offset(34.dp, 38.dp),
+                modifier = Modifier.fillMaxSize().offset(27.dp, 31.dp),
                 contentAlignment = Alignment.BottomEnd,
             ) {
                 Icon(
-                    modifier = Modifier.size(136.dp),
-                    imageVector = AppIcons.Headphones,
+                    modifier = Modifier.size(110.dp),
+                    painter = painterResource(R.drawable.ic_module_status_check),
                     contentDescription = null,
                     tint = statusColor.copy(alpha = 0.78f),
                 )
@@ -169,7 +186,7 @@ private fun StatusCard(active: Boolean, inactiveSummary: String, bluetoothServic
                     },
                     fontSize = 20.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = Color(0xFF101010),
+                    color = titleColor,
                 )
                 Text(
                     text = when {
@@ -180,8 +197,8 @@ private fun StatusCard(active: Boolean, inactiveSummary: String, bluetoothServic
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     color = when {
-                        !active -> Color(0xFFFF5A52)
-                        serviceTimeout -> Color(0xFFFF9F0A)
+                        !active || serviceTimeout -> statusColor
+                        transparent -> titleColor
                         else -> Color(0xFF2F3A32).copy(alpha = 0.78f)
                     },
                     modifier = Modifier.padding(top = 2.dp),
@@ -204,8 +221,44 @@ private fun hasRequiredBluetoothScopes(service: XposedService?): Boolean {
 }
 
 @Composable
+private fun SupportDevelopmentCard(modifier: Modifier = Modifier, onClick: () -> Unit) {
+    AppearanceCard(
+        modifier = modifier.fillMaxWidth(),
+        pressFeedbackType = PressFeedbackType.Tilt,
+        showIndication = true,
+        onClick = onClick,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.support_development),
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = stringResource(R.string.support_development_summary),
+                    fontSize = 13.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            Icon(
+                modifier = Modifier.size(width = 10.dp, height = 16.dp),
+                imageVector = MiuixIcons.Basic.ArrowRight,
+                contentDescription = null,
+                tint = MiuixTheme.colorScheme.onSurfaceVariantActions,
+            )
+        }
+    }
+}
+
+@Composable
 private fun StatCard(title: String, value: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Card(
+    AppearanceCard(
         modifier = modifier.fillMaxWidth(),
         pressFeedbackType = PressFeedbackType.Tilt,
         showIndication = true,
@@ -235,13 +288,12 @@ private fun StatCard(title: String, value: String, modifier: Modifier = Modifier
 
 @Composable
 private fun InfoCard(systemInfo: HomeSystemInfo, xposedService: XposedService?) {
-    Card {
+    AppearanceCard {
         Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
             InfoText(title = "系统版本", content = systemInfo.systemVersion)
             InfoText(title = "应用版本", content = systemInfo.appVersion)
             InfoText(title = "Android 版本", content = systemInfo.androidVersion)
             InfoText(title = "LSPosed 版本", content = lsposedVersion(xposedService).ifBlank { "未知" })
-            InfoText(title = "构建时间", content = systemInfo.buildDate.ifBlank { "未知" })
             InfoText(title = "设备型号", content = systemInfo.deviceModel.ifBlank { "未知" }, bottomPadding = 0.dp)
         }
     }
@@ -267,7 +319,6 @@ private data class HomeSystemInfo(
     val systemVersion: String,
     val appVersion: String,
     val androidVersion: String,
-    val buildDate: String,
     val deviceModel: String,
 )
 
@@ -279,7 +330,6 @@ private fun homeSystemInfo(context: Context): HomeSystemInfo {
         systemVersion = Build.DISPLAY,
         appVersion = "$versionName ($versionCode)",
         androidVersion = "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
-        buildDate = buildDate(BuildConfig.BUILD_TIMESTAMP),
         deviceModel = listOf(Build.MANUFACTURER, Build.MODEL).filter { it.isNotBlank() }.joinToString(" "),
     )
 }
@@ -289,8 +339,4 @@ private fun lsposedVersion(service: XposedService?): String {
     return runCatching {
         "${service.frameworkName} ${service.frameworkVersion} (${service.frameworkVersionCode}), API ${service.apiVersion}"
     }.getOrDefault("")
-}
-
-private fun buildDate(timeMillis: Long): String {
-    return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(timeMillis))
 }

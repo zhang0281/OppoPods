@@ -14,6 +14,10 @@ data class DeviceCapabilities(
     val customEqMaxPresets: Int = 0,
     val gameModeFeatureId: Int = GameModeFeature.LOW_LATENCY,
     val gameModeSupported: Boolean = false,
+    val hiResSupported: Boolean = false,
+    val hiResLossless: Boolean = false,
+    val spatialHiResMutex: Boolean = false,
+    val calibration: CalibrationCapability = CalibrationCapability(),
 )
 
 @kotlinx.serialization.Serializable
@@ -21,6 +25,8 @@ data class EqPresetInfo(
     val id: Int,
     val name: String,
     val modeType: Int = -1,
+    val summaryId: Int = 0,
+    val tag: Int = 0,
 )
 
 @kotlinx.serialization.Serializable
@@ -35,6 +41,7 @@ data class EqDevicePreset(
 )
 
 object EqDefaults {
+    const val MAX_NAME_BYTES = 255
     val FREQUENCIES = listOf(62, 250, 1000, 4000, 8000, 16000)
 }
 
@@ -63,5 +70,9 @@ fun detectDeviceCapabilities(
         customEqMaxPresets = detected?.customEqMaxPresets ?: 0,
         gameModeFeatureId = detected?.gameModeFeatureId ?: GameModeFeature.LOW_LATENCY,
         gameModeSupported = detected?.gameModeSupported == true,
+        hiResSupported = detected?.hiResSupported == true,
+        hiResLossless = detected?.hiResLossless == true,
+        spatialHiResMutex = detected?.spatialHiResMutex == true,
+        calibration = detected?.calibration ?: CalibrationCapability(),
     )
 }
